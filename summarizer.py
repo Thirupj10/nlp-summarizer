@@ -1,21 +1,23 @@
 """
-Multi-Document Extractive Summarizer
-=====================================
-Academic NLP Project — Generative AI / Summarization
-Stack: Python + sklearn + regex (no external NLTK downloads needed)
+Political News Multi-Document Summarizer
+=========================================
+Academic NLP Project — Domain-Specific Extractive Summarization
+Stack: Python + sklearn + regex (no external NLTK/spaCy downloads needed)
 
 Pipeline:
-  1. Preprocessing  — sentence split, clean, stopword removal
-  2. TF-IDF scoring — vectorize sentences across all documents
-  3. TextRank-style  — cosine similarity graph + PageRank scoring
-  4. Summary output  — top-K sentences in original order
-  5. ROUGE eval      — ROUGE-1/2/L against reference summaries
+  1. Preprocessing       — sentence split (case-preserved), clean, stopword removal
+  2. TF-IDF scoring       — vectorize sentences across all documents
+  3. TextRank-style       — cosine similarity graph + PageRank scoring
+  4. Political boosting   — domain-keyword density re-ranks sentences
+  5. Entity detection     — rule-based NER for politicians/institutions/parties
+  6. Topic classification — keyword-based tagging (Elections, Policy, etc.)
+  7. Summary output       — top-K sentences in original order
+  8. ROUGE eval           — ROUGE-1/2/L against reference summaries
 """
 
 import re
-import math
 import numpy as np
-from collections import defaultdict, Counter
+from collections import Counter
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -48,10 +50,13 @@ def preprocess_text(text: str) -> str:
     return text
 
 
-def split_sentences(text: str) -> list[str]:
-    """Split text into sentences using regex."""
-    raw = re.split(r'(?<=[.!?])\s+', text.strip())
-    # Filter very short fragments
+def split_sentences_raw(text: str) -> list[str]:
+    """
+    Split into sentences WITHOUT lowercasing — original case is preserved
+    so that capitalization-based entity detection works downstream.
+    """
+    text = re.sub(r'\s+', ' ', text.strip())
+    raw = re.split(r'(?<=[.!?])\s+', text)
     return [s.strip() for s in raw if len(s.split()) > 4]
 
 
@@ -64,16 +69,15 @@ def remove_stopwords(sentence: str) -> str:
 def preprocess_documents(docs: list[str]) -> tuple[list[str], list[str]]:
     """
     Returns:
-      all_sentences   — original sentences (for output)
-      cleaned_sents   — stopword-removed sentences (for TF-IDF)
+      all_sentences   — original-case sentences (for display + NER)
+      cleaned_sents   — lowercased, stopword-removed sentences (for TF-IDF)
     """
     all_sentences = []
     for doc in docs:
-        cleaned_doc = preprocess_text(doc)
-        sents = split_sentences(cleaned_doc)
+        sents = split_sentences_raw(doc)
         all_sentences.extend(sents)
 
-    cleaned_sents = [remove_stopwords(s) for s in all_sentences]
+    cleaned_sents = [remove_stopwords(preprocess_text(s)) for s in all_sentences]
     return all_sentences, cleaned_sents
 
 
@@ -101,12 +105,10 @@ def textrank_scores(tfidf_matrix, damping=0.85, iterations=50) -> np.ndarray:
     np.fill_diagonal(sim_matrix, 0)  # remove self-loops
 
     n = sim_matrix.shape[0]
-    # Normalize rows
     row_sums = sim_matrix.sum(axis=1, keepdims=True)
-    row_sums[row_sums == 0] = 1   # avoid division by zero
+    row_sums[row_sums == 0] = 1
     sim_matrix = sim_matrix / row_sums
 
-    # PageRank iteration
     scores = np.ones(n) / n
     for _ in range(iterations):
         scores = (1 - damping) / n + damping * sim_matrix.T.dot(scores)
@@ -115,50 +117,203 @@ def textrank_scores(tfidf_matrix, damping=0.85, iterations=50) -> np.ndarray:
 
 
 # ─────────────────────────────────────────────
-# 4. SUMMARY GENERATION
+# 4. POLITICAL DOMAIN LEXICON & KEYWORD BOOSTING
 # ─────────────────────────────────────────────
 
-def generate_summary(docs: list[str], top_k: int = 5) -> dict:
+# Weighted political/governance vocabulary. Higher weight = stronger signal
+# that a sentence is centrally about political substance (not just context).
+POLITICAL_KEYWORDS = {
+    "election": 3, "elections": 3, "vote": 2, "votes": 2, "voting": 2,
+    "campaign": 2, "candidate": 2, "ballot": 2, "constituency": 2,
+    "referendum": 3, "electorate": 2, "poll": 2, "polls": 2,
+    "parliament": 3, "legislation": 3, "legislature": 3, "bill": 2,
+    "amendment": 2, "policy": 2, "policies": 2, "government": 2,
+    "governance": 2, "minister": 2, "ministry": 2, "president": 2,
+    "prime minister": 3, "cabinet": 2, "coalition": 2, "opposition": 2,
+    "ruling party": 3, "lawmakers": 2, "senate": 3, "congress": 2,
+    "judiciary": 3, "supreme court": 4, "constitution": 3, "constitutional": 3,
+    "ruling": 2, "verdict": 2, "tribunal": 2,
+    "diplomacy": 3, "diplomatic": 2, "treaty": 3, "sanctions": 3,
+    "foreign policy": 4, "geopolitics": 2, "summit": 2, "bilateral": 2,
+    "negotiations": 2, "alliance": 2, "embassy": 2,
+    "budget": 2, "tariff": 2, "tariffs": 2, "fiscal": 2, "subsidy": 2,
+    "taxation": 2, "economic policy": 3,
+}
+
+
+def political_boost_scores(sentences: list[str]) -> np.ndarray:
     """
-    Full pipeline: preprocess → TF-IDF → TextRank → top-K summary.
+    Computes a normalized (0-1) political-relevance score per sentence
+    based on weighted domain-keyword density.
+    """
+    raw_scores = []
+    for s in sentences:
+        s_low = s.lower()
+        score = 0
+        for kw, weight in POLITICAL_KEYWORDS.items():
+            if kw in s_low:
+                score += weight
+        raw_scores.append(score)
+
+    arr = np.array(raw_scores, dtype=float)
+    if arr.max() > 0:
+        arr = arr / arr.max()
+    return arr
+
+
+# ─────────────────────────────────────────────
+# 5. RULE-BASED NAMED ENTITY DETECTION
+# ─────────────────────────────────────────────
+# Lightweight, dependency-free NER using capitalization heuristics.
+# Detects likely politicians, parties, and institutions (e.g. "Supreme Court",
+# "Election Commission", "Prime Minister's Office"). This is a deliberate
+# design choice to keep the pipeline free of heavy ML/NER libraries —
+# documented as a limitation in the project report.
+
+_TITLE_PATTERN = re.compile(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\b')
+_SENTENCE_INITIAL_SKIP = {
+    "The", "A", "An", "This", "That", "These", "Those", "It", "In", "On",
+    "At", "For", "With", "And", "But", "Or", "As", "After", "Before",
+    "During", "Following", "Despite", "While", "Since",
+}
+
+
+def extract_entities(sentences: list[str], top_n: int = 15) -> list[tuple[str, int]]:
+    """
+    Returns the most frequent capitalized multi/single-word entities.
+    Leading determiner/conjunction words that get swept into a regex match
+    (e.g. "The Election Commission") are stripped so the entity reads cleanly
+    (e.g. "Election Commission").
+    """
+    counts: Counter = Counter()
+    for sent in sentences:
+        sent = sent.strip()
+        for m in _TITLE_PATTERN.finditer(sent):
+            words = m.group(1).split()
+            while words and words[0] in _SENTENCE_INITIAL_SKIP:
+                words.pop(0)
+            if not words:
+                continue
+            phrase = ' '.join(words)
+            if len(phrase) < 3:
+                continue
+            counts[phrase] += 1
+    return counts.most_common(top_n)
+
+
+# ─────────────────────────────────────────────
+# 6. TOPIC CLASSIFICATION (rule-based, keyword density)
+# ─────────────────────────────────────────────
+
+TOPIC_KEYWORDS = {
+    "Elections & Campaigns": [
+        "election", "vote", "campaign", "ballot", "constituency",
+        "referendum", "candidate", "poll", "electorate",
+    ],
+    "Policy & Governance": [
+        "policy", "legislation", "bill", "amendment", "government",
+        "governance", "parliament", "law", "reform", "regulation",
+    ],
+    "International Relations": [
+        "diplomacy", "treaty", "summit", "bilateral", "sanctions",
+        "foreign policy", "geopolitics", "alliance", "diplomatic", "embassy",
+    ],
+    "Judiciary & Law": [
+        "court", "judiciary", "constitution", "ruling", "verdict",
+        "justice", "tribunal", "litigation",
+    ],
+    "Economy & Politics": [
+        "budget", "tariff", "fiscal", "subsidy", "taxation",
+        "economic policy", "trade policy",
+    ],
+}
+
+
+def classify_topics(sentences: list[str]) -> dict:
+    """Returns percentage distribution of sentences across political topics."""
+    text = ' '.join(sentences).lower()
+    scores = {}
+    for topic, kws in TOPIC_KEYWORDS.items():
+        scores[topic] = sum(text.count(kw) for kw in kws)
+
+    total = sum(scores.values())
+    if total == 0:
+        return {topic: 0.0 for topic in TOPIC_KEYWORDS}
+    return {topic: round(v / total * 100, 1) for topic, v in scores.items()}
+
+
+# ─────────────────────────────────────────────
+# 7. SUMMARY GENERATION
+# ─────────────────────────────────────────────
+
+def generate_summary(
+    docs: list[str],
+    top_k: int = 5,
+    use_political_boost: bool = True,
+    boost_weight: float = 0.3,
+) -> dict:
+    """
+    Full pipeline: preprocess -> TF-IDF -> TextRank -> political boost
+    -> top-K summary -> entities -> topic distribution.
 
     Returns a dict with:
-      summary       — final summary string
-      ranked        — list of (score, sentence) sorted by score
-      all_sentences — all extracted sentences
+      summary        — final summary string
+      ranked         — list of (score, sentence) sorted by score
+      all_sentences  — all extracted sentences (original case)
+      entities       — list of (entity, frequency) tuples
+      topics         — dict of topic -> percentage
+      scores         — final combined relevance scores
     """
+    empty = {
+        "summary": "", "ranked": [], "all_sentences": [],
+        "entities": [], "topics": {}, "scores": [],
+    }
     if not docs:
-        return {"summary": "", "ranked": [], "all_sentences": []}
+        return empty
 
     all_sentences, cleaned_sents = preprocess_documents(docs)
-
     if len(all_sentences) == 0:
-        return {"summary": "No extractable sentences found.", "ranked": [], "all_sentences": []}
+        return {**empty, "summary": "No extractable sentences found."}
 
     top_k = min(top_k, len(all_sentences))
 
     tfidf_matrix, _ = build_tfidf_matrix(cleaned_sents)
-    scores = textrank_scores(tfidf_matrix)
+    textrank = textrank_scores(tfidf_matrix)
 
-    # Rank sentences
-    ranked_indices = np.argsort(scores)[::-1]
-    top_indices = sorted(ranked_indices[:top_k])  # restore original order
+    # Normalize TextRank scores to 0-1 before combining with the boost
+    if textrank.max() > 0:
+        textrank_norm = textrank / textrank.max()
+    else:
+        textrank_norm = textrank
+
+    if use_political_boost:
+        boost = political_boost_scores(all_sentences)
+        final_scores = (1 - boost_weight) * textrank_norm + boost_weight * boost
+    else:
+        final_scores = textrank_norm
+
+    ranked_indices = np.argsort(final_scores)[::-1]
+    top_indices = sorted(ranked_indices[:top_k])
 
     summary_sentences = [all_sentences[i] for i in top_indices]
     summary = ' '.join(summary_sentences)
 
-    ranked = [(float(scores[i]), all_sentences[i]) for i in ranked_indices]
+    ranked = [(float(final_scores[i]), all_sentences[i]) for i in ranked_indices]
+    entities = extract_entities(all_sentences)
+    topics = classify_topics(all_sentences)
 
     return {
         "summary": summary,
         "ranked": ranked,
         "all_sentences": all_sentences,
-        "scores": scores.tolist(),
+        "entities": entities,
+        "topics": topics,
+        "scores": final_scores.tolist(),
     }
 
 
 # ─────────────────────────────────────────────
-# 5. ROUGE EVALUATION
+# 8. ROUGE EVALUATION
 # ─────────────────────────────────────────────
 
 def tokenize(text: str) -> list[str]:
@@ -185,7 +340,6 @@ def rouge_n(hypothesis: str, reference: str, n: int) -> dict:
 
 
 def lcs_length(x: list, y: list) -> int:
-    """Compute LCS length (space-optimised DP)."""
     m, n = len(x), len(y)
     prev = [0] * (n + 1)
     for i in range(1, m + 1):
@@ -215,48 +369,70 @@ def evaluate(hypothesis: str, reference: str) -> dict:
 
 
 # ─────────────────────────────────────────────
-# CLI DEMO
+# CLI DEMO — Political news sample documents
 # ─────────────────────────────────────────────
+# Original, neutral, civics-style descriptive text (no real named
+# politicians, no real-article reproduction) — written for demonstration
+# and to avoid copyright/real-person concerns.
 
 SAMPLE_DOCS = [
     """
-    Natural language processing (NLP) is a subfield of linguistics, computer science, and artificial
-    intelligence concerned with the interactions between computers and human language. It involves
-    programming computers to process and analyze large amounts of natural language data. The goal is
-    a computer capable of understanding the contents of documents, including the contextual nuances
-    of the language within them. NLP combines rule-based modeling of human language with statistical,
-    machine learning, and deep learning models.
+    The national Election Commission confirmed today that the general election will be held
+    in five phases over the coming month, with more than nine hundred million citizens eligible
+    to vote. The ruling coalition and the main opposition alliance have both launched their
+    campaigns, focusing heavily on economic policy and employment. Election officials said
+    additional security personnel would be deployed in sensitive constituencies to ensure a
+    free and fair voting process. The Election Commission also announced new measures to
+    speed up vote counting and reduce delays in announcing results.
     """,
     """
-    Transformer models have revolutionized the field of NLP since the introduction of the attention
-    mechanism. BERT and GPT are two prominent examples of transformer-based architectures. BERT uses
-    bidirectional training of transformers for language modeling, achieving state-of-the-art results
-    on many benchmarks. GPT models use autoregressive language modeling and have scaled to billions
-    of parameters. These models are pre-trained on large corpora and fine-tuned for downstream tasks
-    such as classification, summarization, translation, and question answering.
+    Parliament passed a major piece of legislation this week after weeks of debate between the
+    ruling party and the opposition. The bill, which amends existing labor regulations, was
+    approved by a majority vote in the lower house and now moves to the upper house for final
+    review. The Prime Minister's office welcomed the passage of the bill, calling it a step
+    toward modernizing governance. Opposition lawmakers criticized parts of the legislation,
+    arguing that the reforms were rushed through without sufficient public consultation.
     """,
     """
-    Text summarization is the process of creating a short, accurate, and fluent summary of a longer
-    document. Extractive summarization selects existing sentences from the source document to form
-    the summary. Abstractive summarization generates new sentences that may not appear in the original
-    text. Evaluation metrics such as ROUGE measure the overlap between the generated summary and a
-    reference summary. Summarization has applications in news aggregation, scientific literature
-    review, legal document processing, and customer feedback analysis.
+    Foreign ministers from several countries met at a regional summit to discuss new trade
+    treaties and diplomatic cooperation. The talks focused on reducing tariffs and strengthening
+    bilateral relations amid rising global tensions. Diplomats described the negotiations as
+    constructive, though disagreements remained over sanctions policy. A joint statement issued
+    after the summit emphasized the importance of dialogue and multilateral diplomacy in
+    resolving ongoing disputes between neighboring nations.
+    """,
     """
+    The Supreme Court issued a landmark ruling today on a constitutional challenge to a recent
+    amendment passed by the legislature. In a majority verdict, the judiciary held that the
+    amendment did not violate fundamental rights, though two judges dissented. Legal experts
+    said the ruling could have significant implications for future legislation. The judgment
+    was welcomed by the government, while opposition leaders said they would continue to
+    challenge the law through further appeals to the tribunal.
+    """,
+    """
+    The finance ministry presented its annual budget to parliament, outlining new fiscal policy
+    measures including changes to taxation and subsidy programs. The budget proposes higher
+    spending on infrastructure while introducing tariffs on select imports to protect domestic
+    industries. Economists noted that the economic policy reflects an attempt to balance growth
+    with fiscal discipline. Opposition members criticized the budget, arguing it does not do
+    enough to address inflation and unemployment.
+    """,
 ]
 
 REFERENCE = """
-NLP enables computers to process human language using machine learning and deep learning.
-Transformer models like BERT and GPT have advanced NLP tasks including summarization.
-Text summarization can be extractive or abstractive and is evaluated using ROUGE metrics.
+The Election Commission announced a multi-phase general election with strict security measures.
+Parliament passed new labor legislation despite opposition criticism over insufficient consultation.
+A regional summit addressed trade treaties and diplomatic cooperation amid sanctions disagreements.
+The Supreme Court upheld a constitutional amendment in a majority ruling, with two dissenting judges.
+The government's new budget introduced fiscal policy changes including tariffs and taxation reforms.
 """
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("  Multi-Document NLP Summarizer")
+    print("  Political News Multi-Document Summarizer")
     print("=" * 60)
 
-    result = generate_summary(SAMPLE_DOCS, top_k=4)
+    result = generate_summary(SAMPLE_DOCS, top_k=5, use_political_boost=True, boost_weight=0.3)
 
     print(f"\n📄 Input: {len(SAMPLE_DOCS)} documents")
     print(f"   Total sentences extracted: {len(result['all_sentences'])}\n")
@@ -266,13 +442,25 @@ if __name__ == "__main__":
     print("─" * 60)
     print(result["summary"])
 
-    print("\n─" * 60)
+    print("\n" + "─" * 60)
+    print("🏷️  TOPIC DISTRIBUTION:")
+    print("─" * 60)
+    for topic, pct in result["topics"].items():
+        print(f"  {topic:28s} {pct:5.1f}%")
+
+    print("\n" + "─" * 60)
+    print("🧑‍⚖️  TOP DETECTED ENTITIES:")
+    print("─" * 60)
+    for ent, freq in result["entities"][:10]:
+        print(f"  {ent:30s} ×{freq}")
+
+    print("\n" + "─" * 60)
     print("🏆 TOP RANKED SENTENCES:")
     print("─" * 60)
     for i, (score, sent) in enumerate(result["ranked"][:6], 1):
         print(f"  {i}. [{score:.4f}] {sent[:90]}...")
 
-    print("\n─" * 60)
+    print("\n" + "─" * 60)
     print("📊 ROUGE EVALUATION:")
     print("─" * 60)
     scores = evaluate(result["summary"], REFERENCE)
